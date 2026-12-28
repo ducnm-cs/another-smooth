@@ -124,6 +124,7 @@ pub fn uninstall() -> Done {
     call(Call::Quit);
     std::thread::sleep(Duration::from_millis(1500));
     taskbar::restore();
+    let _ = crate::telemetry_host::uninstall_task();
     let _ = claude_undo();
     set_autostart(false)?;
     let _ = std::fs::remove_file(shortcut());

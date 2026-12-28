@@ -27,7 +27,17 @@ pub fn size(st: &State, ctx: Ctx, w: &What) -> (f32, f32) {
             (cols * 236.0 + 20.0, (n.div_ceil(4) as f32 * 176.0 + 20.0 + keys).min(max))
         }
         What::Widget(i) => match i {
-            Island::Memory | Island::Cpu => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
+            Island::Memory => (340.0, PAD * 2.0 + 30.0 + 92.0 + 34.0 + TOP as f32 * 38.0),
+            Island::Cpu => {
+                let hint = if st.stats.cpu_temp.is_none() && st.stats.cpu_power.is_none() { 44.0 } else { 0.0 };
+                (340.0, PAD * 2.0 + 30.0 + 88.0 + hint + 34.0 + TOP as f32 * 38.0)
+            }
+            Island::Gpu => {
+                let g = st.selected_gpu();
+                let vram = if g.is_some_and(|x| x.vram_total > 0) { 46.0 } else { 0.0 };
+                let pick = if st.stats.gpus.len() > 1 { 30.0 + st.stats.gpus.len() as f32 * 46.0 } else { 0.0 };
+                (340.0, (PAD * 2.0 + 30.0 + 24.0 + 88.0 + vram + pick).min(max))
+            }
             Island::Network => (340.0, PAD * 2.0 + 30.0 + 150.0 + 66.0),
             Island::Disk => (330.0, PAD * 2.0 + 34.0 + st.stats.disks.len().max(1) as f32 * 72.0 + 40.0),
             Island::Ai => (404.0, (PAD * 2.0 + 34.0 + if plans(st).next().is_none() { 210.0 } else { plans_height(st) - 10.0 }).min(max).min(620.0)),
@@ -77,17 +87,53 @@ pub fn draw(ui: &mut Ui, w: &What) {
         }
         Island::Cpu => {
             title(ui, &mut a, tr("Processor"), "");
-            let mut r = a.cut_top(80.0);
-            a.cut_top(12.0);
-            ui.card(r);
-            r = r.inset(14.0, 12.0);
-            ui.text(&percent(st.stats.cpu), r.cut_left(86.0), 26.0, 600, c.text);
-            let mut h: Vec<f32> = st.cpu.iter().copied().collect();
-            while h.len() < 60 {
-                h.insert(0, 0.0);
+            metric_cards(ui, &mut a, Some(st.stats.cpu), st.stats.cpu_temp, st.stats.cpu_power);
+            if st.stats.cpu_temp.is_none() && st.stats.cpu_power.is_none() {
+                ui.button(a.cut_top(34.0), None, tr("Enable CPU sensors (PawnIO)"), Kind::Normal, Act::SetupTelemetry);
+                a.cut_top(10.0);
             }
-            ui.p.chart(r, &h, 2.0, load_color(&c, st.stats.cpu), true);
             top(ui, a, false);
+        }
+        Island::Gpu => {
+            let gpu = st.selected_gpu().cloned();
+            let kind = gpu.as_ref().map_or("", |g| if g.discrete { tr("Dedicated") } else { tr("Integrated") });
+            title(ui, &mut a, tr("Graphics"), kind);
+            if let Some(gpu) = gpu {
+                ui.text(&gpu.name, a.cut_top(20.0), 12.5, 400, c.dim);
+                a.cut_top(4.0);
+                metric_cards(ui, &mut a, gpu.load, gpu.temp, gpu.power);
+                if gpu.vram_total > 0 {
+                    let r = a.cut_top(38.0);
+                    a.cut_top(8.0);
+                    ui.card(r);
+                    let q = r.inset(14.0, 0.0);
+                    ui.right(&format!("{} / {}", bytes(gpu.vram_used), bytes(gpu.vram_total)), q, 12.5, 600, c.text);
+                    ui.text("VRAM", q, 12.5, 400, c.dim);
+                }
+                if st.stats.gpus.len() > 1 {
+                    ui.text(tr("Graphics card"), a.cut_top(24.0), 12.5, 600, c.dim);
+                    a.cut_top(6.0);
+                    for g in &st.stats.gpus {
+                        let r = a.cut_top(46.0).inset(0.0, 3.0);
+                        let on = g.id == gpu.id;
+                        ui.card(r);
+                        let id = g.id.clone();
+                        let s = ui.spot(r, &g.name, 14.0, Act::Set(std::rc::Rc::new(move |cfg| cfg.bar.gpu = id.clone())));
+                        s.role = Role::Radio(on);
+                        let mut q = r.inset(14.0, 0.0);
+                        if on {
+                            ui.p.icon(g::CHECK, q.cut_right(18.0), 13.0, c.accent);
+                            q.cut_right(6.0);
+                        }
+                        let tag = if g.discrete { tr("Dedicated") } else { tr("Integrated") };
+                        let tw = ui.p.measure(tag, 11.5, 400) + 6.0;
+                        ui.right(tag, q.cut_right(tw), 11.5, 400, c.faint);
+                        ui.text(&short_gpu_name(&g.name), q, 13.0, if on { 600 } else { 400 }, c.text);
+                    }
+                }
+            } else {
+                ui.empty(a, g::GPU, tr("No graphics card found"), "");
+            }
         }
         Island::Network => {
             title(ui, &mut a, tr("Network"), if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name });
@@ -158,6 +204,23 @@ pub fn draw(ui: &mut Ui, w: &What) {
             }
         }
         _ => {}
+    }
+}
+
+fn metric_cards(ui: &mut Ui, a: &mut Rect, load: Option<f32>, temp: Option<f32>, power: Option<f32>) {
+    let c = ui.c;
+    let row = a.cut_top(76.0);
+    a.cut_top(12.0);
+    let items = [
+        (tr("Load"), load.map(percent).unwrap_or_else(|| "—".into()), load.map_or(c.faint, |v| if v > 0.8 { load_color(&c, v) } else { c.text })),
+        (tr("Temp"), temp.map(celsius).unwrap_or_else(|| "—".into()), temp.map_or(c.faint, |t| temp_color(&c, t))),
+        (tr("Power"), power.map(watts).unwrap_or_else(|| "—".into()), power.map_or(c.faint, |_| c.text)),
+    ];
+    for (r, (label, val, col)) in row.columns(3, 8.0).into_iter().zip(items) {
+        ui.card(r);
+        let q = r.inset(12.0, 11.0);
+        ui.text(label, rect(q.x, q.y, q.w, 16.0), 11.5, 400, c.dim);
+        ui.text(&val, rect(q.x, q.y + 22.0, q.w, 28.0), 21.0, 600, col);
     }
 }
 

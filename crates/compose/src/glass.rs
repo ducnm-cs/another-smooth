@@ -30,8 +30,10 @@ pub fn span(d: Duration) -> TimeSpan {
 /// How the glass is made; shared by all pieces on one screen.
 #[derive(Clone)]
 pub enum Backdrop {
-    /// What is behind the window, blurred live by the compositor.
-    Live,
+    /// Nearly clear live glass (lightest tint, crisp rim).
+    Clear,
+    /// Windows 11 Acrylic-style frosted backdrop with vivid saturation and subtle grain.
+    Acrylic,
     /// The wallpaper, blurred once. Placed at the origin of the overlay.
     Wallpaper(CompositionBrush),
     Solid,
@@ -41,6 +43,7 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     pub shadow: CompositionNineGridBrush,
     pub shadow_reach: f32,
+    pub noise: CompositionSurfaceBrush,
 }
 
 impl GlassStyle {
@@ -55,8 +58,29 @@ impl GlassStyle {
         let nine = gfx.compositor.CreateNineGridBrush()?;
         nine.SetInsets(inset)?;
         nine.SetSource(layer.brush())?;
-        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach })
+
+        // Fine 64x64 procedural grain for Acrylic material.
+        const G: u32 = 64;
+        let grain = grain_pixels(G);
+        let g_layer = gfx.layer()?;
+        g_layer.paint(G as f32, G as f32, 1.0, |p| p.raw(G, G, &grain))?;
+        let noise = g_layer.brush().clone();
+        noise.SetStretch(CompositionStretch::UniformToFill)?;
+        Ok(GlassStyle { backdrop, shadow: nine, shadow_reach: reach, noise })
     }
+}
+
+fn grain_pixels(n: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity((n * n * 4) as usize);
+    let mut seed: u32 = 0x9e37_79b9;
+    for _ in 0..(n * n) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let v = (seed >> 24) as u8;
+        out.extend_from_slice(&[v, v, v, 255]);
+    }
+    out
 }
 
 fn shadow_pixels(n: u32, reach: f32, corner: f32, strength: f32) -> Vec<u8> {
@@ -92,6 +116,7 @@ pub struct Glass {
     props: CompositionPropertySet,
     backdrop: SpriteVisual,
     tint: SpriteVisual,
+    noise: SpriteVisual,
     shadow: SpriteVisual,
     rim: ShapeVisual,
     /// Clipped to the shape; its origin is the overlay's origin.
@@ -138,12 +163,13 @@ impl Glass {
         let body = c.CreateContainerVisual()?;
         body.SetSize(Vector2 { X: overlay.0, Y: overlay.1 })?;
         body.SetClip(&c.CreateGeometricClipWithGeometry(&geo)?)?;
-        let (backdrop, tint) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
-        for v in [&backdrop, &tint] {
+        let (backdrop, tint, noise) = (c.CreateSpriteVisual()?, c.CreateSpriteVisual()?, c.CreateSpriteVisual()?);
+        for v in [&backdrop, &tint, &noise] {
             v.StartAnimation(h!("Offset"), &pos3)?;
             v.StartAnimation(h!("Size"), &size)?;
             body.Children()?.InsertAtTop(v)?;
         }
+        noise.SetIsVisible(false)?;
         let content = c.CreateContainerVisual()?;
         body.Children()?.InsertAtTop(&content)?;
         let above = c.CreateContainerVisual()?;
@@ -170,6 +196,7 @@ impl Glass {
             props,
             backdrop,
             tint,
+            noise,
             shadow,
             rim,
             content,
@@ -201,14 +228,23 @@ impl Glass {
         Ok(x)
     }
 
+    /// Show or hide the drop shadow behind this glass piece.
+    pub fn set_shadow(&self, on: bool) -> Result<()> {
+        self.shadow.SetIsVisible(on)
+    }
+
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
         let c = &self.gfx.compositor;
         match &s.backdrop {
-            Backdrop::Live => {
+            Backdrop::Clear | Backdrop::Acrylic => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
-                    // Raw blur washes colours out; put some life back.
+                    let sat = match &s.backdrop {
+                        Backdrop::Clear => 1.12,
+                        _ if p.dark => 1.55,
+                        _ => 1.35,
+                    };
                     let src = CompositionEffectSourceParameter::Create(h!("behind"))?;
-                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, if p.dark { 1.55 } else { 1.35 });
+                    let fx = Effect::saturation(src.cast::<IGraphicsEffectSource>()?, sat);
                     let brush = c.CreateEffectFactory(&fx)?.CreateBrush()?;
                     brush.SetSourceParameter(h!("behind"), &behind)?;
                     self.backdrop.SetBrush(&brush)?;
@@ -219,16 +255,24 @@ impl Glass {
             Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
         }
+        let is_live = matches!(s.backdrop, Backdrop::Clear | Backdrop::Acrylic);
         if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
-            if live {
+            if is_live {
                 let src = CompositionEffectSourceParameter::Create(h!("below"))?;
                 let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
                 brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
                 f.SetBrush(&brush)?;
             }
-            f.SetIsVisible(live)?;
+            f.SetIsVisible(is_live)?;
         }
+        // Subtle grain overlay for Acrylic material.
+        let acrylic = matches!(s.backdrop, Backdrop::Acrylic);
+        if acrylic {
+            self.noise.SetBrush(&s.noise)?;
+            self.noise.SetOpacity(if p.dark { 0.032 } else { 0.022 })?;
+        }
+        self.noise.SetIsVisible(acrylic)?;
+
         // The wallpaper is drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);
         if let Backdrop::Wallpaper(_) = s.backdrop {
@@ -240,18 +284,26 @@ impl Glass {
             self.backdrop.StartAnimation(h!("Offset"), &expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
             self.backdrop.StartAnimation(h!("Size"), &expr(h!("Vector2(g.w, g.h)"))?)?;
         }
+        let (top_tint, bot_tint, rim_col) = match &s.backdrop {
+            Backdrop::Clear => (
+                p.tint.0.alpha((p.tint.0.a * 0.28).min(0.26)),
+                p.tint.1.alpha((p.tint.1.a * 0.36).min(0.32)),
+                p.rim.alpha((p.rim.a * 1.45).min(0.45)),
+            ),
+            _ => (p.tint.0, p.tint.1, p.rim),
+        };
         let tint = c.CreateLinearGradientBrush()?;
         tint.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         tint.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.tint.0))?)?;
-        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.tint.1))?)?;
+        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(top_tint))?)?;
+        tint.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(bot_tint))?)?;
         self.tint.SetBrush(&tint)?;
 
         let rim = c.CreateLinearGradientBrush()?;
         rim.SetStartPoint(Vector2 { X: 0.0, Y: 0.0 })?;
         rim.SetEndPoint(Vector2 { X: 0.0, Y: 1.0 })?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(p.rim))?)?;
-        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(p.rim.alpha(p.rim.a * 0.3)))?)?;
+        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(0.0, ui_color(rim_col))?)?;
+        rim.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(1.0, ui_color(rim_col.alpha(rim_col.a * 0.3)))?)?;
         self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?.SetStrokeBrush(&rim)?;
 
         self.shadow.SetBrush(&s.shadow)?;

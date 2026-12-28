@@ -21,9 +21,30 @@ pub struct Disk {
     pub busy: f32,
 }
 #[derive(Clone, Debug, PartialEq, Default)]
+pub struct Gpu {
+    /// Stable identifier (vendor:device:luid).
+    pub id: String,
+    pub name: String,
+    /// Dedicated card vs integrated graphics.
+    pub discrete: bool,
+    /// 0–1.
+    pub load: Option<f32>,
+    /// Core temperature in °C (not hotspot).
+    pub temp: Option<f32>,
+    /// Power draw in Watts.
+    pub power: Option<f32>,
+    pub vram_used: u64,
+    pub vram_total: u64,
+}
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Stats {
     /// 0–1.
     pub cpu: f32,
+    /// Overall CPU core/package temperature in °C (not hotspot).
+    pub cpu_temp: Option<f32>,
+    /// CPU package power draw in Watts.
+    pub cpu_power: Option<f32>,
+    pub gpus: Vec<Gpu>,
     pub mem_used: u64,
     pub mem_total: u64,
     pub disks: Vec<Disk>,
@@ -46,6 +67,7 @@ pub struct Sampler {
     drives: std::collections::HashMap<u32, (i64, i64)>,
     per_process: std::collections::HashMap<u32, u64>,
     process_total: u64,
+    sensors: crate::sensors::Sensors,
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -80,7 +102,18 @@ impl Sampler {
         self.net = Some((rx, tx, now));
         let mut disks = disks();
         self.activity(&mut disks);
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks, down, up }
+        let sens = self.sensors.read();
+        Stats {
+            cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 },
+            cpu_temp: sens.cpu_temp,
+            cpu_power: sens.cpu_power,
+            gpus: sens.gpus,
+            mem_used: m.ullTotalPhys - m.ullAvailPhys,
+            mem_total: m.ullTotalPhys,
+            disks,
+            down,
+            up,
+        }
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.

@@ -16,6 +16,14 @@ macro_rules! choice {
 }
 
 choice!(Edge { Bottom, Top });
+impl Edge {
+    pub fn opposite(self) -> Edge {
+        match self {
+            Edge::Bottom => Edge::Top,
+            Edge::Top => Edge::Bottom,
+        }
+    }
+}
 choice!(
     /// Which open apps the bar of a screen shows, when there is one on every screen. `MainAndOwn`: all of them on the
     /// main one, elsewhere those with a window there. `Own`: on each those with a window there; pins stay on the main one.
@@ -49,7 +57,19 @@ choice!(
     /// What the disk island tells: the space that is left, or how busy the drive is.
     DiskShows { Free, Activity }
 );
-choice!(Glass { Live, Wallpaper, Solid });
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Glass {
+    Clear,
+    #[default]
+    #[serde(alias = "live")]
+    Acrylic,
+    Wallpaper,
+    Solid,
+}
+impl Glass {
+    pub const ALL: &'static [Glass] = &[Glass::Clear, Glass::Acrylic, Glass::Wallpaper, Glass::Solid];
+}
 choice!(Theme { Dark, Light, Auto });
 choice!(MotionStyle { Springy, Calm });
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
@@ -98,6 +118,7 @@ pub enum Island {
     Apps,
     Memory,
     Cpu,
+    Gpu,
     Disk,
     Network,
     Ai,
@@ -109,10 +130,29 @@ pub enum Island {
 
 impl Island {
     pub const ALL: &'static [Island] =
-        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray];
+        &[Island::Status, Island::Pill, Island::Apps, Island::Memory, Island::Cpu, Island::Gpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper, Island::Tray];
     /// The pill and the apps are the bar itself; the rest can be switched off.
     pub fn fixed(self) -> bool {
         matches!(self, Island::Pill | Island::Apps | Island::Status)
+    }
+}
+
+/// Which metrics to display on a hardware pill (CPU / GPU).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Metrics {
+    pub load: bool,
+    pub temp: bool,
+    pub power: bool,
+}
+impl Default for Metrics {
+    fn default() -> Self {
+        Self { load: true, temp: true, power: true }
+    }
+}
+impl Metrics {
+    pub fn any(&self) -> bool {
+        self.load || self.temp || self.power
     }
 }
 
@@ -166,10 +206,29 @@ pub struct Look {
     pub album_colour: bool,
 }
 
+/// What the pill displays at rest when nothing urgent is showing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PillCfg {
+    pub greeting: bool,
+    pub clock: bool,
+    pub weather: bool,
+    pub notifications: bool,
+    pub todo: bool,
+}
+impl Default for PillCfg {
+    fn default() -> Self {
+        Self { greeting: true, clock: false, weather: true, notifications: true, todo: false }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Bar {
     pub edge: Edge,
+    /// Show the greeting/notification pill centred on the opposite screen edge (Dynamic Island style).
+    pub pill_opposite: bool,
+    pub pill: PillCfg,
     pub order: Vec<Island>,
     pub all_screens: bool,
     /// Only with a bar on every screen.
@@ -185,6 +244,10 @@ pub struct Bar {
     pub middle_click_closes: bool,
     pub labels: bool,
     pub disk: DiskShows,
+    /// Selected GPU id; empty picks the primary discrete GPU (or first GPU).
+    pub gpu: String,
+    pub cpu_metrics: Metrics,
+    pub gpu_metrics: Metrics,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
@@ -195,6 +258,20 @@ pub struct Bar {
 }
 
 impl Bar {
+    pub fn pill_edge(&self) -> Edge {
+        if self.pill_opposite {
+            self.edge.opposite()
+        } else {
+            self.edge
+        }
+    }
+    pub fn edge_of(&self, i: Island) -> Edge {
+        if i == Island::Pill {
+            self.pill_edge()
+        } else {
+            self.edge
+        }
+    }
     pub fn toggle_tray_pin(&mut self, key: &str) {
         if self.tray_pins.iter().any(|k| k == key) {
             self.tray_pins.retain(|k| k != key);
@@ -308,7 +385,7 @@ impl Default for Look {
     fn default() -> Self {
         Self {
             theme: Theme::Auto,
-            glass: Glass::Live,
+            glass: Glass::Acrylic,
             tint: 0.62,
             accent: String::new(),
             font: String::new(),
@@ -324,7 +401,9 @@ impl Default for Bar {
         use Island::*;
         Self {
             edge: Edge::Bottom,
-            order: vec![Disk, Memory, Cpu, Status, Pill, Apps, Ai],
+            pill_opposite: false,
+            pill: PillCfg::default(),
+            order: vec![Disk, Memory, Cpu, Gpu, Status, Apps, Pill, Ai],
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
@@ -335,6 +414,9 @@ impl Default for Bar {
             middle_click_closes: false,
             labels: true,
             disk: DiskShows::Free,
+            gpu: String::new(),
+            cpu_metrics: Metrics::default(),
+            gpu_metrics: Metrics::default(),
             pins: None,
             hidden_apps: vec![],
             icons: BTreeMap::new(),
@@ -431,7 +513,7 @@ impl Config {
                 self.bar.order.insert(at.min(self.bar.order.len()), must);
             }
         }
-        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.3, 0.95) } else { 0.62 };
+        self.look.tint = if self.look.tint.is_finite() { self.look.tint.clamp(0.05, 0.95) } else { 0.62 };
         self.bar.icon_size = if self.bar.icon_size.is_finite() { self.bar.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
         if !matches!(self.look.accent.as_str(), "" | "windows") && Color::parse(&self.look.accent).is_none() {
             self.look.accent.clear();

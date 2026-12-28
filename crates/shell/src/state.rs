@@ -111,6 +111,7 @@ pub enum Field {
     Limits,
     Name,
     Font,
+    Accent,
     Filter,
     /// The search in what was copied.
     Clips,
@@ -213,6 +214,7 @@ pub enum Act {
     Town(Town),
     Set(Change),
     Autostart(bool),
+    SetupTelemetry,
     ClaudeSetup,
     /// Ask for a new version now.
     LookForUpdate,
@@ -643,6 +645,33 @@ impl State {
     pub fn unread(&self) -> usize {
         self.notes.len()
     }
+    /// The GPU chosen in settings, or the primary discrete GPU (falling back to the first one).
+    pub fn selected_gpu(&self) -> Option<&os::stats::Gpu> {
+        let pick = &self.cfg.bar.gpu;
+        if !pick.is_empty() {
+            if let Some(g) = self.stats.gpus.iter().find(|g| g.id == *pick || g.name == *pick) {
+                return Some(g);
+            }
+        }
+        self.stats.gpus.iter().find(|g| g.discrete).or_else(|| self.stats.gpus.first())
+    }
+}
+
+/// Short display name for compact controls (e.g. "NVIDIA GeForce RTX 4060 Laptop GPU" → "RTX 4060").
+pub fn short_gpu_name(name: &str) -> String {
+    let mut s = name.replace("(TM)", "").replace("(R)", "");
+    for prefix in ["NVIDIA GeForce ", "NVIDIA ", "AMD ", "Intel(R) ", "Intel "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_string();
+            break;
+        }
+    }
+    for suffix in [" Laptop GPU", " Graphics", " GPU"] {
+        if let Some(rest) = s.strip_suffix(suffix) {
+            s = rest.to_string();
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[cfg(test)]

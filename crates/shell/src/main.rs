@@ -16,6 +16,7 @@ mod search;
 mod state;
 mod surface;
 mod take;
+mod telemetry_host;
 mod ui;
 mod uia;
 mod update;
@@ -28,12 +29,15 @@ use windows::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
 use windows::Win32::UI::HiDpi::*;
 
 const HELP: &str = "smooth [option]
-  (nothing)     start, or open the settings of the running copy
-  --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
-  --quit        end the running copy
-  --restore     bring the Windows taskbar back
-  --install     copy to your programs, with a shortcut
-  --uninstall   remove that copy
+  (nothing)             start, or open the settings of the running copy
+  --try                 start beside the Windows taskbar: nothing is hidden, no keys are taken
+  --quit                end the running copy
+  --restore             bring the Windows taskbar back
+  --install             copy to your programs, with a shortcut
+  --uninstall           remove that copy
+  --telemetry           run the background PawnIO CPU telemetry collector
+  --install-telemetry   register & start the background CPU telemetry Scheduled Task (admin)
+  --uninstall-telemetry remove the background CPU telemetry Scheduled Task
   --version";
 
 /// How long to wait for Explorer where there is nothing else to do.
@@ -76,6 +80,9 @@ fn main() {
         }
         "--install" => end(install::install()),
         "--uninstall" => end(install::uninstall()),
+        "--telemetry" => telemetry_host::run(),
+        "--install-telemetry" => end(telemetry_host::install_task()),
+        "--uninstall-telemetry" => end(telemetry_host::uninstall_task()),
         "--claude-statusline" => install::claude_line(),
         "--version" => println!("{} {}", smooth_core::APP, env!("CARGO_PKG_VERSION")),
         "--help" | "-h" | "/?" => println!("{HELP}"),

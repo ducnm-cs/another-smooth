@@ -368,6 +368,10 @@ impl App {
                 self.st.autostart = crate::install::autostart();
                 self.dirty |= topic::VIEW;
             }
+            Act::SetupTelemetry => {
+                crate::telemetry_host::launch_install();
+                self.later(Tick::Stats, 1500);
+            }
             Act::ClaudeSetup => {
                 match crate::install::claude_setup() {
                     Ok(()) => self.say("Claude Code", tr("Connected. The limits appear after its next answer.")),
@@ -583,7 +587,7 @@ impl App {
                     self.say(tr("There is no such file"), &from);
                 }
             }
-            Field::Name | Field::Font | Field::Github => self.set_field(None),
+            Field::Name | Field::Font | Field::Accent | Field::Github => self.set_field(None),
         }
     }
     /// Fields that hold a setting take effect when they are left.
@@ -593,6 +597,17 @@ impl App {
         match f {
             Field::Name => self.set(|c| c.general.name = t),
             Field::Font => self.set(|c| c.look.font = t),
+            Field::Accent => {
+                if t.is_empty() {
+                    self.set(|c| c.look.accent.clear());
+                } else if let Some(col) = smooth_core::color::Color::parse(&t) {
+                    let hex = col.hex();
+                    self.st.drafts.insert(Field::Accent, smooth_core::edit::TextBox::new(&hex));
+                    self.set(|c| c.look.accent = hex);
+                } else {
+                    self.say(tr("Use a hex colour like #7aa2f7"), "");
+                }
+            }
             Field::Github => {
                 // A pasted address of the profile is fine too.
                 let name = t.trim_end_matches('/').rsplit(['/', '@']).next().unwrap_or("").to_string();

@@ -5,7 +5,7 @@ use smooth_compose::painter::Shared;
 use smooth_compose::Align;
 use smooth_core::agents::Phase;
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Ai, Count, Detail, DiskShows, Island};
+use smooth_core::config::{Ai, Count, Detail, DiskShows, Island, Metrics};
 use smooth_core::date::{countdown, minutes, span, Date};
 use smooth_core::feeds::Sky;
 use smooth_core::i18n::{plural, tr, weekday_short};
@@ -86,7 +86,11 @@ fn detail(st: &State, i: Island) -> String {
     let s = &st.stats;
     match i {
         Island::Memory if s.mem_total > 0 => format!("{}, {}", percent(s.mem_used as f32 / s.mem_total as f32), bytes(s.mem_used)),
-        Island::Cpu => percent(s.cpu),
+        Island::Cpu => hardware_detail(Some(s.cpu), s.cpu_temp, s.cpu_power, &st.cfg.bar.cpu_metrics),
+        Island::Gpu => st.selected_gpu().map_or_else(String::new, |g| {
+            let m = hardware_detail(g.load, g.temp, g.power, &st.cfg.bar.gpu_metrics);
+            if m.is_empty() { g.name.clone() } else { format!("{}: {m}", short_gpu_name(&g.name)) }
+        }),
         Island::Disk => s.disks.first().map_or(String::new(), |d| match st.cfg.bar.disk {
             DiskShows::Free => format!("{}: {} {}", d.letter, bytes(d.free), tr("free")),
             DiskShows::Activity => format!("{}: {} {}", d.letter, percent(d.busy), tr("active")),
@@ -129,6 +133,7 @@ fn whole(st: &State, i: Island) -> Option<(String, Act)> {
         }),
         Island::Memory => w("Memory"),
         Island::Cpu => w("Processor"),
+        Island::Gpu => w("Graphics"),
         Island::Disk => w("Disks"),
         Island::Network => w("Network"),
         Island::Ai => w("AI limits"),
@@ -147,6 +152,106 @@ fn on_bar(st: &State) -> impl Iterator<Item = (&smooth_core::usage::Plan, smooth
 
 pub fn percent(v: f32) -> String {
     format!("{}%", (v.clamp(0.0, 1.0) * 100.0).round() as u32)
+}
+pub fn celsius(t: f32) -> String {
+    format!("{}°C", t.round() as i32)
+}
+pub fn watts(w: f32) -> String {
+    if w > 0.0 && w < 9.95 {
+        format!("{w:.1}W")
+    } else {
+        format!("{}W", w.round().max(0.0) as u32)
+    }
+}
+pub fn temp_color(c: &Palette, t: f32) -> Color {
+    if t >= 88.0 {
+        c.bad
+    } else if t >= 75.0 {
+        c.warn
+    } else {
+        c.text
+    }
+}
+fn hardware_detail(load: Option<f32>, temp: Option<f32>, power: Option<f32>, m: &Metrics) -> String {
+    let mut parts = vec![];
+    let fallback_load = !m.any() || (!m.load && (temp.is_none() || !m.temp) && (power.is_none() || !m.power));
+    if m.load || fallback_load {
+        if let Some(v) = load {
+            parts.push(percent(v));
+        }
+    }
+    if m.temp {
+        if let Some(t) = temp {
+            parts.push(celsius(t));
+        }
+    }
+    if m.power {
+        if let Some(w) = power {
+            parts.push(watts(w));
+        }
+    }
+    parts.join(", ")
+}
+fn draw_gpu_icon(ui: &mut Ui, r: Rect, col: Color) {
+    let cx = r.cx();
+    let cy = r.cy();
+    // Horizontal graphics card shroud + PCIe connector + fan + exhaust vents.
+    let body = rect(cx - 8.5, cy - 5.2, 17.0, 10.4);
+    ui.p.stroke(body, 2.2, 1.35, col);
+    // Left PCIe bracket notch & bottom PCIe gold fingers tab.
+    ui.p.fill(rect(body.x - 1.2, body.y + 1.5, 1.4, body.h - 3.0), 0.5, col);
+    ui.p.fill(rect(body.x + 2.4, body.bottom() - 0.2, 6.2, 1.5), 0.6, col);
+    // Circular cooling fan on left half.
+    let fx = body.x + 5.6;
+    let fy = body.cy();
+    ui.p.arc(fx, fy, 3.0, 1.15, 0.0, 1.0, col);
+    ui.p.circle(fx, fy, 1.1, col);
+    // Two heatsink fins / exhaust slots on right half.
+    ui.p.fill(rect(body.x + 10.8, body.y + 3.0, 3.6, 1.35), 0.6, col);
+    ui.p.fill(rect(body.x + 10.8, body.y + 6.0, 3.6, 1.35), 0.6, col);
+}
+fn hardware_pill(f: &mut Flow, glyph: Option<char>, load: Option<f32>, temp: Option<f32>, power: Option<f32>, m: &Metrics, empty: &str) {
+    let c = f.c;
+    match glyph {
+        Some(ch) => f.icon(ch, 15.0, c.dim),
+        None => f.add(19.0, |ui, r| draw_gpu_icon(ui, r, c.dim)),
+    }
+    f.gap(7.0);
+    let show_temp = m.temp && temp.is_some();
+    let show_power = m.power && power.is_some();
+    let show_load = (m.load || (!show_temp && !show_power)) && load.is_some();
+    let mut drawn = false;
+    let sep = |f: &mut Flow, drawn: &mut bool| {
+        if *drawn {
+            f.gap(5.0);
+            f.text("·", 12.0, 400, c.faint);
+            f.gap(5.0);
+        }
+        *drawn = true;
+    };
+    if show_load {
+        if let Some(v) = load {
+            sep(f, &mut drawn);
+            let col = if v > 0.8 { load_color(&c, v) } else { c.text };
+            f.sized(&percent(v), "88%", 13.0, 600, col);
+        }
+    }
+    if show_temp {
+        if let Some(t) = temp {
+            sep(f, &mut drawn);
+            let col = temp_color(&c, t);
+            f.sized(&celsius(t), "88°C", 13.0, if t >= 75.0 { 600 } else { 500 }, col);
+        }
+    }
+    if show_power {
+        if let Some(w) = power {
+            sep(f, &mut drawn);
+            f.sized(&watts(w), "88W", 12.5, 400, c.dim);
+        }
+    }
+    if !drawn {
+        f.text(empty, 12.5, 400, c.dim);
+    }
 }
 pub fn load_color(c: &Palette, v: f32) -> Color {
     if v > 0.92 {
@@ -277,13 +382,6 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                     s.detail = detail;
                 }
             };
-            if let Some(w) = &st.weather {
-                chunk(f, tr("Weather"), degrees(st, w.temp), Act::Toggle(What::Weather), &mut |f| {
-                    f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
-                    f.gap(5.0);
-                    f.text(&degrees(st, w.temp), 13.0, 600, c.text);
-                });
-            }
             let now = format!("{}, {}", if st.net.name.is_empty() { tr("Not connected") } else { &st.net.name }, percent(st.sound.volume));
             chunk(f, tr("Quick settings"), now, Act::Toggle(What::Quick(Quick::Main)), &mut |f| {
                 if !st.in_use.microphone.is_empty() {
@@ -327,18 +425,15 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.sized(&bytes(s.mem_used), &bytes(s.mem_total), 12.5, 400, c.dim);
         }
         Island::Cpu => {
-            let v = st.stats.cpu;
-            f.icon(g::CPU, 15.0, c.dim);
-            f.gap(7.0);
-            f.sized(&percent(v), "88%", 13.0, 600, c.text);
-            f.gap(8.0);
-            f.add(52.0, |ui, r| {
-                let mut h: Vec<f32> = st.cpu.iter().copied().collect();
-                while h.len() < 30 {
-                    h.insert(0, 0.0);
-                }
-                ui.p.chart(rect(r.x, 11.0, r.w, r.h - 22.0), &h[h.len() - 30..], 1.6, load_color(&c, v), true);
-            });
+            let s = &st.stats;
+            hardware_pill(f, Some(g::CPU), Some(s.cpu), s.cpu_temp, s.cpu_power, &st.cfg.bar.cpu_metrics, "—");
+        }
+        Island::Gpu => {
+            if let Some(gpu) = st.selected_gpu() {
+                hardware_pill(f, None, gpu.load, gpu.temp, gpu.power, &st.cfg.bar.gpu_metrics, &short_gpu_name(&gpu.name));
+            } else {
+                hardware_pill(f, None, None, None, None, &st.cfg.bar.gpu_metrics, "GPU");
+            }
         }
         Island::Disk => {
             let d = st.stats.disks.first().cloned().unwrap_or_default();
@@ -550,11 +645,64 @@ fn pill(f: &mut Flow, st: &State) {
     let c = f.c;
     match st.pill() {
         Pill::Idle => {
-            f.gap(18.0);
-            f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
-            f.gap(9.0);
-            f.text(&greeting(st), 13.5, 600, c.text);
-            f.gap(20.0);
+            let p = &st.cfg.bar.pill;
+            let unread = st.unread();
+            let pending = st.todos.iter().filter(|t| !t.done).count();
+            f.gap(16.0);
+            let mut drawn = false;
+            let sep = |f: &mut Flow, drawn: &mut bool| {
+                if *drawn {
+                    f.gap(8.0);
+                    f.text("·", 12.0, 400, c.faint);
+                    f.gap(8.0);
+                }
+                *drawn = true;
+            };
+            if p.greeting {
+                sep(f, &mut drawn);
+                f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+                f.gap(9.0);
+                f.text(&greeting(st), 13.5, 600, c.text);
+            }
+            if p.clock {
+                sep(f, &mut drawn);
+                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.5, 600, c.text);
+            }
+            if p.weather {
+                if let Some(w) = &st.weather {
+                    sep(f, &mut drawn);
+                    let start = f.x - 6.0;
+                    f.text(sky_glyph(w.sky, w.day), 14.0, 400, c.text);
+                    f.gap(5.0);
+                    f.text(&degrees(st, w.temp), 13.0, 600, c.text);
+                    let r = rect(start, 4.0, f.x - start + 6.0, f.h - 8.0);
+                    if let Some(ui) = &mut f.ui {
+                        let s = ui.spot(r, tr("Weather"), 16.0, Act::Toggle(What::Weather));
+                        s.alt = Act::Open(What::Menu(Menu::Bar));
+                        s.detail = degrees(st, w.temp);
+                    }
+                }
+            }
+            if p.notifications && unread > 0 {
+                sep(f, &mut drawn);
+                f.icon(g::BELL, 13.0, c.accent);
+                f.gap(5.0);
+                let label = plural(unread as u64, "Notification", "Notifications", ["powiadomienie", "powiadomienia", "powiadomień"]);
+                f.text(&label, 12.5, 600, c.text);
+            }
+            if p.todo && pending > 0 {
+                sep(f, &mut drawn);
+                f.icon(g::TODO, 13.0, c.dim);
+                f.gap(4.0);
+                f.text(&pending.to_string(), 12.5, 600, c.dim);
+            }
+            if !drawn {
+                // Keep a minimal Dynamic Island indicator even when all optional items are off or zero.
+                f.add(8.0, |ui, r| ui.p.circle(r.cx(), r.cy(), 3.5, c.accent));
+                f.gap(8.0);
+                f.sized(&st.clock(minutes(st.now)), &st.clock(20 * 60), 13.0, 600, c.dim);
+            }
+            f.gap(16.0);
         }
         Pill::Agents => {
             let list = st.busy_agents();

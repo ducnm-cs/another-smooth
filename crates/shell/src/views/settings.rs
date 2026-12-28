@@ -175,6 +175,7 @@ pub fn island_name(i: Island) -> &'static str {
         Island::Apps => tr("Apps"),
         Island::Memory => tr("Memory"),
         Island::Cpu => tr("Processor"),
+        Island::Gpu => tr("Graphics"),
         Island::Disk => tr("Disks"),
         Island::Network => tr("Network"),
         Island::Ai => tr("AI limits"),
@@ -205,12 +206,14 @@ fn rows(l: &mut List, p: Page) {
             l.pick(tr("Theme"), "", picks!(cfg.look.theme, look.theme; tr("Dark") => Theme::Dark, tr("Light") => Theme::Light, tr("Like Windows") => Theme::Auto));
             l.pick(
                 tr("Background"),
-                tr("Live blurs what is behind; wallpaper costs less"),
-                picks!(cfg.look.glass, look.glass; tr("Live") => Glass::Live, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
+                tr("Live glass, blurred wallpaper, or solid"),
+                picks!(cfg.look.glass, look.glass; tr("Clear") => Glass::Clear, "Acrylic" => Glass::Acrylic, tr("Wallpaper") => Glass::Wallpaper, tr("Solid") => Glass::Solid),
             );
-            if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 230.0) {
-                let r = rect(q.right() - 220.0, q.cy() - 15.0, 220.0, 30.0);
-                l.ui.slider(r, (cfg.look.tint - 0.3) / 0.65, None, tr("Tint"), Slide::Tint);
+            if let Some(q) = l.row(tr("Tint"), tr("How strongly the glass is coloured"), 255.0) {
+                let r = rect(q.right() - 245.0, q.cy() - 15.0, 195.0, 30.0);
+                l.ui.slider(r, (cfg.look.tint - 0.05) / 0.90, None, tr("Tint"), Slide::Tint);
+                let col = l.ui.c.text;
+                l.ui.right(&format!("{}%", (cfg.look.tint * 100.0).round() as u32), rect(q.right() - 44.0, q.y, 44.0, q.h), 12.5, 400, col);
             }
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
@@ -226,6 +229,12 @@ fn rows(l: &mut List, p: Page) {
         Page::Bar => {
             l.section(tr("Position"));
             l.pick(tr("Place on the screen"), "", picks!(cfg.bar.edge, bar.edge; tr("Bottom") => Edge::Bottom, tr("Top") => Edge::Top));
+            l.toggle(
+                tr("Pill on the opposite edge"),
+                tr("Centred on the opposite edge; stays visible while media plays"),
+                cfg.bar.pill_opposite,
+                |c| c.bar.pill_opposite ^= true,
+            );
             l.toggle(tr("On every screen"), "", cfg.bar.all_screens, |c| c.bar.all_screens ^= true);
             if cfg.bar.all_screens {
                 l.pick(
@@ -245,12 +254,44 @@ fn rows(l: &mut List, p: Page) {
                 Hide::Covered => l.note(tr("The bar leaves while a window reaches it. The pill still comes out for notifications, codes and the volume.")),
                 Hide::Always => l.note(tr("The pill still comes out for notifications, codes and the volume.")),
             }
+            l.section(tr("On the pill"));
+            l.toggle(tr("Greeting"), tr("Good morning, afternoon, evening"), cfg.bar.pill.greeting, |c| c.bar.pill.greeting ^= true);
+            l.toggle(tr("Clock"), "", cfg.bar.pill.clock, |c| c.bar.pill.clock ^= true);
+            l.toggle(tr("Weather"), "", cfg.bar.pill.weather, |c| c.bar.pill.weather ^= true);
+            l.toggle(tr("Unread notifications"), tr("Shown when you have unread notifications"), cfg.bar.pill.notifications, |c| c.bar.pill.notifications ^= true);
+            l.toggle(tr("Pending to-dos"), tr("Shown when tasks are left to do"), cfg.bar.pill.todo, |c| c.bar.pill.todo ^= true);
             l.section(tr("Islands"));
             l.note(tr("Drag islands along the bar to arrange them."));
             l.button(tr("Tray icons"), "", tr("Choose"), Act::Open(What::Quick(Quick::Tray)));
             for i in Island::ALL.iter().copied().filter(|i| !i.fixed() && *i != Island::Tray) {
                 let on = cfg.bar.order.contains(&i);
                 l.switch(island_name(i), "", on, Act::Set(Rc::new(move |c| if on { c.bar.order.retain(|x| *x != i) } else { c.bar.order.push(i) })));
+            }
+            if cfg.bar.order.contains(&Island::Cpu) {
+                let m = &cfg.bar.cpu_metrics;
+                l.section(tr("Processor pill"));
+                l.toggle(tr("Show load (%)"), "", m.load, |c| c.bar.cpu_metrics.load ^= true);
+                l.toggle(tr("Show temperature (°C)"), tr("Overall core temperature, not hotspot"), m.temp, |c| c.bar.cpu_metrics.temp ^= true);
+                l.toggle(tr("Show power (W)"), "", m.power, |c| c.bar.cpu_metrics.power ^= true);
+            }
+            if cfg.bar.order.contains(&Island::Gpu) {
+                let m = &cfg.bar.gpu_metrics;
+                l.section(tr("Graphics pill"));
+                if st.stats.gpus.len() > 1 {
+                    let chosen = st.selected_gpu().map(|g| g.id.clone()).unwrap_or_default();
+                    let labels: Vec<String> = std::iter::once(tr("Automatic").to_string()).chain(st.stats.gpus.iter().map(|g| short_gpu_name(&g.name))).collect();
+                    let items: Vec<Pick> = std::iter::once((labels[0].as_str(), cfg.bar.gpu.is_empty(), Rc::new(|c: &mut Config| c.bar.gpu.clear()) as Change))
+                        .chain(st.stats.gpus.iter().enumerate().map(|(idx, g)| {
+                            let id = g.id.clone();
+                            let active = !cfg.bar.gpu.is_empty() && g.id == chosen;
+                            (labels[idx + 1].as_str(), active, Rc::new(move |c: &mut Config| c.bar.gpu = id.clone()) as Change)
+                        }))
+                        .collect();
+                    l.pick(tr("Graphics card"), tr("Choose integrated or dedicated GPU"), &items);
+                }
+                l.toggle(tr("Show load (%)"), "", m.load, |c| c.bar.gpu_metrics.load ^= true);
+                l.toggle(tr("Show temperature (°C)"), tr("Overall core temperature, not hotspot"), m.temp, |c| c.bar.gpu_metrics.temp ^= true);
+                l.toggle(tr("Show power (W)"), "", m.power, |c| c.bar.gpu_metrics.power ^= true);
             }
             if cfg.bar.order.contains(&Island::Disk) {
                 l.pick(tr("On the disk island"), "", picks!(cfg.bar.disk, bar.disk; tr("Free space") => DiskShows::Free, tr("Activity") => DiskShows::Activity));
@@ -471,35 +512,49 @@ const EXAMPLE: &str = r#"{"name": "Budget", "windows": [{"label": "Tokens", "use
 fn accent(l: &mut List) {
     let st = l.ui.st;
     let cur = st.cfg.look.accent.clone();
-    let Some(q) = l.row(tr("Accent"), tr("Automatic follows the wallpaper"), 321.0) else { return };
-    let c = l.ui.c;
-    let choices = ["", "windows", "#7aa2f7", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#facc15", "#4ade80", "#2dd4bf"];
-    let mut x = q.right();
-    for hex in choices.iter().rev() {
-        let r = rect(x - 28.0, q.cy() - 13.0, 26.0, 26.0);
-        x -= 31.0;
-        let letter = match *hex {
-            "" => "A",
-            "windows" => "W",
-            _ => "",
-        };
-        let own = st.look.accent.filter(|_| *hex == "windows").map(|c| smooth_core::color::readable(smooth_core::color::rgb(c)));
-        let col = own.or(smooth_core::color::Color::parse(hex)).unwrap_or(st.accent);
-        l.ui.p.circle(r.cx(), r.cy(), 10.0, col);
-        if !letter.is_empty() {
-            l.ui.center(letter, r, 11.0, 600, smooth_core::color::rgb(0x101014));
+    // 24 swatches in two balanced rows: Automatic, Windows, plus 22 curated colours.
+    const ROWS: [&[&str]; 2] = [
+        &["", "windows", "#60a5fa", "#7aa2f7", "#818cf8", "#a78bfa", "#c084fc", "#e879f9", "#f472b6", "#fb7185", "#f87171", "#fb923c"],
+        &["#f59e0b", "#facc15", "#a3e635", "#4ade80", "#34d399", "#2dd4bf", "#22d3ee", "#38bdf8", "#93c5fd", "#d8b4fe", "#fda4af", "#cbd5e1"],
+    ];
+    let card = l.a.cut_top(120.0).inset(0.0, 3.0);
+    if !l.dry {
+        let c = l.ui.c;
+        l.ui.p.fill(card, ROW_RADIUS, c.card);
+        let q = card.inset(ROW_PAD, 10.0);
+        l.ui.text(tr("Accent"), rect(q.x, q.y, q.w, 20.0), 13.5, 400, c.text);
+        l.ui.text(tr("Automatic follows the wallpaper"), rect(q.x, q.y + 19.0, q.w, 16.0), 12.0, 400, c.faint);
+        let step = ((q.w - 26.0) / 11.0).min(46.0);
+        for (ri, row) in ROWS.iter().enumerate() {
+            let cy = q.y + 52.0 + ri as f32 * 31.0;
+            for (ci, hex) in row.iter().enumerate() {
+                let cx = q.x + 13.0 + ci as f32 * step;
+                let r = rect(cx - 13.0, cy - 13.0, 26.0, 26.0);
+                let letter = match *hex {
+                    "" => "A",
+                    "windows" => "W",
+                    _ => "",
+                };
+                let own = st.look.accent.filter(|_| *hex == "windows").map(|c| smooth_core::color::readable(smooth_core::color::rgb(c)));
+                let col = own.or(smooth_core::color::Color::parse(hex)).unwrap_or(st.accent);
+                l.ui.p.circle(r.cx(), r.cy(), 10.0, col);
+                if !letter.is_empty() {
+                    l.ui.center(letter, r, 11.0, 600, smooth_core::color::rgb(0x101014));
+                }
+                if hex.eq_ignore_ascii_case(&cur) {
+                    l.ui.p.ring(r.cx(), r.cy(), 12.6, 1.8, 1.0, c.text, c.text);
+                }
+                let v = (*hex).to_string();
+                let name = match *hex {
+                    "" => tr("Automatic"),
+                    "windows" => tr("As in Windows"),
+                    _ => hex,
+                };
+                l.ui.spot(r, name, 13.0, Act::Set(Rc::new(move |c| c.look.accent = v.clone()))).role = Role::Radio(hex.eq_ignore_ascii_case(&cur));
+            }
         }
-        if *hex == cur {
-            l.ui.p.ring(r.cx(), r.cy(), 12.6, 1.8, 1.0, c.text, c.text);
-        }
-        let v = hex.to_string();
-        let name = match *hex {
-            "" => tr("Automatic"),
-            "windows" => tr("As in Windows"),
-            _ => hex,
-        };
-        l.ui.spot(r, name, 13.0, Act::Set(Rc::new(move |c| c.look.accent = v.clone()))).role = Role::Radio(*hex == cur);
     }
+    l.field(tr("Custom accent"), tr("Hex colour like #7aa2f7; empty for automatic"), Field::Accent, "#7aa2f7");
 }
 
 fn short_url(u: &str) -> String {
